@@ -70,10 +70,24 @@ Optionen:
 Linux braucht außerdem die Entwicklerpakete für ALSA, X11, Xrandr, Xinerama,
 Xcursor, Xcomposite, Freetype und Fontconfig (siehe `.github/workflows/build.yml`).
 
-**Fertige Builds**: Jeder Push baut das Plugin über GitHub Actions für Windows,
-macOS (Universal) und Linux. Die VST3-Dateien gibt es im Reiter *Actions* beim
-jeweiligen Lauf unter *Artifacts*. Die Builds sind nicht signiert. Unter macOS
-musst du das Plugin daher eventuell mit
+## Fertige Builds (GitHub Actions)
+
+Jeder Push (auf jeden Branch) und jeder Pull Request baut das Plugin automatisch
+für Windows, macOS (Universal: Apple Silicon + Intel) und Linux und lässt die
+DSP-Tests laufen. Reine Doku-Änderungen (`*.md`, `docs/`) lösen keinen Build aus.
+
+Download: Reiter *Actions* → gewünschter Lauf → unten unter *Artifacts*:
+
+- `Envelope-VST3-<System>`: das VST3-Plugin
+- `Envelope-Standalone-<System>`: die Standalone-App
+
+Jedes Artifact enthält ein Archiv (`.zip` bzw. `.tar.gz`). Entpacken und das
+Plugin in den VST3-Ordner kopieren (siehe oben). Artifacts werden 90 Tage aufbewahrt.
+
+Wird ein Versions-Tag wie `v0.1.0` gepusht, hängt die Pipeline alle Dateien
+zusätzlich an ein GitHub-Release.
+
+Die Builds sind nicht signiert. Unter macOS musst du das Plugin daher eventuell mit
 `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Envelope.vst3`
 freigeben.
 
