@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <array>
 
 #include "PluginProcessor.h"
 
@@ -34,6 +35,7 @@ public:
 
 private:
     void timerCallback() override;
+    float getWindowMs() const;
 
     EnvelopeAudioProcessor& processor;
     int lastTriggerCount = 0;
@@ -41,6 +43,7 @@ private:
     float level = 1.0f;
     float msSinceTrigger = 0.0f;
     float inputLevel = 0.0f;
+    std::array<float, 9> lastSnapshot {};
 };
 
 /** A labelled rotary knob attached to a parameter. */
@@ -65,6 +68,7 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void parentHierarchyChanged() override;
 
 private:
     void timerCallback() override;
