@@ -1,4 +1,4 @@
-# Envelope
+# Envelope Tool
 
 Ein schlankes VST3-Effekt-Plugin, das die Lautstärke einer Spur mit einer
 editierbaren Hüllkurve formt. Die Hüllkurve wird entweder **im Takt der DAW**
@@ -52,7 +52,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
 
-Das Plugin liegt danach unter `build/Envelope_artefacts/Release/VST3/Envelope.vst3`.
+Das Plugin liegt danach unter `build/Envelope_artefacts/Release/VST3/Envelope Tool.vst3`.
 Kopiere es in den VST3-Ordner deines Systems:
 
 - Windows: `C:\Program Files\Common Files\VST3`
@@ -88,7 +88,7 @@ Wird ein Versions-Tag wie `v0.1.0` gepusht, hängt die Pipeline alle Dateien
 zusätzlich an ein GitHub-Release.
 
 Die Builds sind nicht signiert. Unter macOS musst du das Plugin daher eventuell mit
-`xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Envelope.vst3`
+`xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Envelope Tool.vst3`
 freigeben.
 
 ## Aufbau

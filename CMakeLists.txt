@@ -31,7 +31,7 @@ endif()
 # ---------------------------------------------------------------------------
 juce_add_plugin(Envelope
     COMPANY_NAME                "Bebe Audio"
-    PRODUCT_NAME                "Envelope"
+    PRODUCT_NAME                "Envelope Tool"
     BUNDLE_ID                   "com.bebeaudio.envelope"
     PLUGIN_MANUFACTURER_CODE    Bebe
     PLUGIN_CODE                 Envl
