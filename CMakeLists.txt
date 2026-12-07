@@ -21,7 +21,7 @@ else()
     include(FetchContent)
     FetchContent_Declare(JUCE
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-        GIT_TAG        8.0.4
+        GIT_TAG        8.0.15
         GIT_SHALLOW    ON)
     FetchContent_MakeAvailable(JUCE)
 endif()
@@ -37,7 +37,7 @@ juce_add_plugin(Envelope
     PLUGIN_CODE                 Envl
     FORMATS                     VST3 Standalone
     IS_SYNTH                    FALSE
-    NEEDS_MIDI_INPUT            FALSE
+    NEEDS_MIDI_INPUT            TRUE
     NEEDS_MIDI_OUTPUT           FALSE
     IS_MIDI_EFFECT              FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
