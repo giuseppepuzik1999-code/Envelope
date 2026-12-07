@@ -97,28 +97,28 @@ jobs:
         run: |
           $out = "build/Envelope_artefacts/Release"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "$out/VST3/Envelope.vst3" -DestinationPath dist/Envelope-VST3-Windows.zip
-          Compress-Archive -Path "$out/Standalone/Envelope.exe" -DestinationPath dist/Envelope-Standalone-Windows.zip
+          Compress-Archive -Path "$out/VST3/Envelope Tool.vst3" -DestinationPath dist/Envelope-VST3-Windows.zip
+          Compress-Archive -Path "$out/Standalone/Envelope Tool.exe" -DestinationPath dist/Envelope-Standalone-Windows.zip
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
           out=build/Envelope_artefacts/Release
           # Ad-hoc-Signatur, damit Apple-Silicon-Macs das Bundle laden.
-          codesign --force --deep --sign - "$out/VST3/Envelope.vst3"
-          codesign --force --deep --sign - "$out/Standalone/Envelope.app"
-          lipo -info "$out/VST3/Envelope.vst3/Contents/MacOS/Envelope"
+          codesign --force --deep --sign - "$out/VST3/Envelope Tool.vst3"
+          codesign --force --deep --sign - "$out/Standalone/Envelope Tool.app"
+          lipo -info "$out/VST3/Envelope Tool.vst3/Contents/MacOS/Envelope Tool"
           mkdir -p dist
-          ditto -c -k --keepParent "$out/VST3/Envelope.vst3" dist/Envelope-VST3-macOS.zip
-          ditto -c -k --keepParent "$out/Standalone/Envelope.app" dist/Envelope-Standalone-macOS.zip
+          ditto -c -k --keepParent "$out/VST3/Envelope Tool.vst3" dist/Envelope-VST3-macOS.zip
+          ditto -c -k --keepParent "$out/Standalone/Envelope Tool.app" dist/Envelope-Standalone-macOS.zip
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
           out=build/Envelope_artefacts/Release
           mkdir -p dist
-          tar -czf dist/Envelope-VST3-Linux.tar.gz -C "$out/VST3" Envelope.vst3
-          tar -czf dist/Envelope-Standalone-Linux.tar.gz -C "$out/Standalone" Envelope
+          tar -czf dist/Envelope-VST3-Linux.tar.gz -C "$out/VST3" "Envelope Tool.vst3"
+          tar -czf dist/Envelope-Standalone-Linux.tar.gz -C "$out/Standalone" "Envelope Tool"
 
       - name: Upload VST3
         uses: actions/upload-artifact@v4
