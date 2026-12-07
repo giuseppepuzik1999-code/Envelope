@@ -12,7 +12,8 @@ namespace
 
     juce::String msToText (float v, int)
     {
-        return v < 1000.0f ? juce::String (v, v < 10.0f ? 1 : 0) + " ms"
+        // note: juce::String (v, 0) would print all decimals, so round explicitly
+        return v < 1000.0f ? (v < 10.0f ? juce::String (v, 1) : juce::String (juce::roundToInt (v))) + " ms"
                            : juce::String (v / 1000.0f, 2) + " s";
     }
 
