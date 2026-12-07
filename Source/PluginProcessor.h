@@ -48,6 +48,9 @@ public:
     /** Length of one sync step in milliseconds at the current tempo. */
     double getStepLengthMs() const;
 
+    /** Length of one sync step in quarter notes (bars use the host's time signature). */
+    double getStepInQuarters() const;
+
     // ---- state shared with the editor (written on the audio thread) ----
     std::atomic<float> uiEnvelopeLevel   { 1.0f };   // current gain applied (0..1)
     std::atomic<float> uiMsSinceTrigger  { 0.0f };
@@ -57,7 +60,6 @@ public:
     std::atomic<bool>  uiHostPlaying     { false };
 
 private:
-    double getStepInQuarters() const;
 
     env::EnvelopeGenerator envelope;
     env::TransientDetector detector;

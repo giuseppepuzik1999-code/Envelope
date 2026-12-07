@@ -46,6 +46,14 @@ rechts blinkt bei jedem Trigger.
 10× feinere Schritte, Doppelklick setzt auf den Standardwert zurück, ein Klick
 auf den Wert darunter erlaubt die direkte Eingabe (z. B. `-37.5`).
 
+**Kurve direkt bearbeiten**: Im Kurvenfenster lassen sich die Punkte ziehen.
+Erster Punkt = Attack, zweiter = Hold (beide waagerecht), Endpunkt = Decay
+(waagerecht) und Sustain (senkrecht). Den Decay-Abschnitt hoch- oder
+runterziehen biegt die Kurve (Curve). Shift = fein, Doppelklick auf einen Punkt
+setzt ihn zurück. Im Tempo-Sync-Modus zeigt das Fenster die Notenwerte
+(1/2, 1/4, 1/8, …; bei Triolen-Teilern 1/16T usw.) als beschriftete Linien,
+und die Punkte rasten dort ein (Shift gedrückt = ohne Einrasten).
+
 ### MIDI in FL Studio an den Effekt schicken
 
 1. Envelope wie gewohnt in einen Mixer-Insert laden.

@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 
+#include <algorithm>
 #include <cmath>
 
 using LNF = EnvelopeLookAndFeel;
@@ -78,6 +79,7 @@ void EnvelopeLookAndFeel::drawComboBox (juce::Graphics& g, int width, int height
 //==============================================================================
 EnvelopeDisplay::EnvelopeDisplay (EnvelopeAudioProcessor& p) : processor (p)
 {
+    setRepaintsOnMouseActivity (false); // only repaint when the hovered handle actually changes
     startTimerHz (60);
 }
 
@@ -123,14 +125,15 @@ void EnvelopeDisplay::timerCallback()
     msSinceTrigger = newMs;
     inputLevel = newInput;
 
-    // Parameter changes (knobs, automation, mode) also change the drawing.
+    // Parameter changes (knobs, automation, mode, dragging the curve) also change the drawing.
     const auto settings = processor.getEnvelopeSettings();
     const float depth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
     const float mode  = processor.apvts.getRawParameterValue (ParamIDs::mode)->load();
     const float thr   = processor.apvts.getRawParameterValue (ParamIDs::threshold)->load();
     const float step  = (float) processor.getStepLengthMs();
-    const std::array<float, 9> snapshot { settings.attackMs, settings.holdMs, settings.decayMs, settings.sustain,
-                                           settings.curve, depth, mode, thr, step };
+    const float stepQ = (float) processor.getStepInQuarters();
+    const std::array<float, 10> snapshot { settings.attackMs, settings.holdMs, settings.decayMs, settings.sustain,
+                                            settings.curve, depth, mode, thr, step, stepQ };
     if (snapshot != lastSnapshot)
     {
         lastSnapshot = snapshot;
@@ -143,6 +146,10 @@ void EnvelopeDisplay::timerCallback()
 
 float EnvelopeDisplay::getWindowMs() const
 {
+    // While dragging in Transient/MIDI mode the window would otherwise rescale under the mouse.
+    if (dragging != Target::None && dragWindowMs > 0.0f)
+        return dragWindowMs;
+
     // Time window shown: one grid step in sync mode, otherwise the envelope length + some sustain.
     const auto settings = processor.getEnvelopeSettings();
     const bool sync = processor.apvts.getRawParameterValue (ParamIDs::mode)->load() < 0.5f;
@@ -152,14 +159,395 @@ float EnvelopeDisplay::getWindowMs() const
     return std::isfinite (windowMs) && windowMs > 0.0f ? windowMs : 1000.0f;
 }
 
+juce::Rectangle<float> EnvelopeDisplay::getPlotArea() const
+{
+    auto plot = getLocalBounds().toFloat().reduced (14.0f, 16.0f);
+    plot.removeFromRight (26.0f); // room for the gain meter
+    return plot;
+}
+
+//==============================================================================
+std::vector<EnvelopeDisplay::GridLevel> EnvelopeDisplay::getGridLevels (double stepQuarters, bool triplet, double barQuarters)
+{
+    std::vector<GridLevel> candidates;
+
+    // Bars (only when the step spans several bars)
+    for (int bars : { 2, 1 })
+        candidates.push_back ({ bars * barQuarters, bars == 1 ? juce::String ("1 Bar") : juce::String (bars) + " Bars" });
+
+    // Note values: straight or triplet, following the selected division
+    for (int den : { 2, 4, 8, 16, 32, 64 })
+    {
+        const double q = 4.0 / den;
+        if (triplet)
+            candidates.push_back ({ q * 2.0 / 3.0, "1/" + juce::String (den) + "T" });
+        else
+            candidates.push_back ({ q, "1/" + juce::String (den) });
+    }
+
+    std::vector<GridLevel> levels;
+    for (auto& c : candidates)
+    {
+        if (c.quarters <= 0.0 || c.quarters >= stepQuarters - 1.0e-6)
+            continue;
+        // In 4/4 "1/1" and "1 Bar" would be the same line; keep the first (bar) one.
+        const bool duplicate = std::any_of (levels.begin(), levels.end(),
+                                            [&] (const GridLevel& l) { return std::abs (l.quarters - c.quarters) < 1.0e-6; });
+        if (! duplicate)
+            levels.push_back (c);
+    }
+
+    std::sort (levels.begin(), levels.end(), [] (const GridLevel& a, const GridLevel& b) { return a.quarters > b.quarters; });
+    return levels;
+}
+
+namespace
+{
+    constexpr float minLinePx  = 7.0f;   // finer grids than this are not drawn
+    constexpr float minLabelPx = 26.0f;  // levels get a label once their lines are this far apart
+    constexpr float handleRadius = 5.0f;
+    constexpr float hitRadius = 10.0f;
+
+    bool isMultipleOf (double value, double step)
+    {
+        const double r = std::fmod (value, step);
+        return r < 1.0e-6 || step - r < 1.0e-6;
+    }
+
+    struct SyncInfo
+    {
+        bool sync = false;
+        double stepQ = 1.0;
+        bool triplet = false;
+        double barQ = 4.0;
+    };
+
+    SyncInfo getSyncInfo (EnvelopeAudioProcessor& p)
+    {
+        SyncInfo info;
+        info.sync = juce::roundToInt (p.apvts.getRawParameterValue (ParamIDs::mode)->load()) == (int) TriggerMode::TempoSync;
+        info.stepQ = p.getStepInQuarters();
+        const auto index = juce::jlimit (0, (int) divisions.size() - 1,
+                                         (int) p.apvts.getRawParameterValue (ParamIDs::division)->load());
+        const auto& d = divisions[(size_t) index];
+        info.triplet = juce::String (d.name).endsWithChar ('T');
+        info.barQ = d.bars > 0.0 ? info.stepQ / d.bars : 4.0;
+        if (! std::isfinite (info.stepQ) || info.stepQ <= 0.0) info.stepQ = 1.0;
+        if (! std::isfinite (info.barQ) || info.barQ <= 0.0) info.barQ = 4.0;
+        return info;
+    }
+}
+
+void EnvelopeDisplay::drawNoteGrid (juce::Graphics& g, const juce::Rectangle<float>& plot, const juce::Rectangle<float>& bounds)
+{
+    const auto info = getSyncInfo (processor);
+    auto levels = getGridLevels (info.stepQ, info.triplet, info.barQ);
+
+    // keep only levels whose lines are far enough apart to read
+    levels.erase (std::remove_if (levels.begin(), levels.end(), [&] (const GridLevel& l)
+                  { return (float) (l.quarters / info.stepQ) * plot.getWidth() < minLinePx; }), levels.end());
+    if (levels.size() > 4)
+        levels.resize (4); // more than four nested levels just looks busy
+
+    // Draw from fine to coarse; each line is drawn once, in the style of the coarsest level it belongs to.
+    for (int li = (int) levels.size() - 1; li >= 0; --li)
+    {
+        const auto& lvl = levels[(size_t) li];
+        const float alpha = li == 0 ? 0.55f : li == 1 ? 0.36f : li == 2 ? 0.22f : 0.13f;
+        g.setColour (LNF::dimText.withAlpha (alpha));
+
+        for (int k = 1; k * lvl.quarters < info.stepQ - 1.0e-6; ++k)
+        {
+            const double pos = k * lvl.quarters;
+            bool coarser = false;
+            for (int c = 0; c < li && ! coarser; ++c)
+                coarser = isMultipleOf (pos, levels[(size_t) c].quarters);
+            if (coarser)
+                continue;
+
+            const float x = plot.getX() + (float) (pos / info.stepQ) * plot.getWidth();
+            g.drawVerticalLine (juce::roundToInt (x), plot.getY(), plot.getBottom());
+        }
+    }
+
+    // Labels sit in the strip above the plot, on the first line of each level (1/2 at half, 1/4 at a quarter, ...).
+    g.setFont (juce::FontOptions (10.0f, juce::Font::bold));
+    juce::Array<juce::Rectangle<float>> used;
+    for (size_t li = 0; li < levels.size(); ++li)
+    {
+        const auto& lvl = levels[li];
+        if ((float) (lvl.quarters / info.stepQ) * plot.getWidth() < minLabelPx)
+            break;
+
+        const float x = plot.getX() + (float) (lvl.quarters / info.stepQ) * plot.getWidth();
+        const float w = (float) juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), lvl.name) + 6.0f;
+        auto r = juce::Rectangle<float> (w, plot.getY() - bounds.getY() - 2.0f)
+                     .withCentre ({ x, (bounds.getY() + plot.getY()) * 0.5f });
+        r = r.withX (juce::jlimit (plot.getX(), plot.getRight() - w, r.getX()));
+
+        bool overlaps = false;
+        for (auto& u : used)
+            overlaps = overlaps || u.intersects (r);
+        if (overlaps)
+            continue;
+        used.add (r);
+
+        g.setColour (LNF::dimText.withAlpha (li == 0 ? 1.0f : li == 1 ? 0.8f : 0.6f));
+        g.drawText (lvl.name, r, juce::Justification::centred, false);
+    }
+}
+
+std::vector<double> EnvelopeDisplay::getSnapTimesMs (float windowMs) const
+{
+    std::vector<double> times;
+    const auto info = getSyncInfo (processor);
+    if (! info.sync)
+        return times;
+
+    const auto levels = getGridLevels (info.stepQ, info.triplet, info.barQ);
+    const auto plotW = getPlotArea().getWidth();
+    for (size_t li = 0; li < levels.size() && li < 4; ++li)
+    {
+        const auto& l = levels[li];
+        if ((float) (l.quarters / info.stepQ) * plotW < minLinePx)
+            break;
+        for (int k = 1; k * l.quarters < info.stepQ - 1.0e-6; ++k)
+            times.push_back (k * l.quarters / info.stepQ * windowMs);
+    }
+    times.push_back (windowMs); // end of the step
+    return times;
+}
+
+//==============================================================================
+juce::Point<float> EnvelopeDisplay::getHandlePosition (Target t, const juce::Rectangle<float>& plot, float windowMs) const
+{
+    const auto s = processor.getEnvelopeSettings();
+    const float depth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
+    auto timeToX = [&] (float ms)
+    {
+        // Handles beyond the window stay pinned to its right edge so they can still be grabbed.
+        return plot.getX() + juce::jlimit (0.0f, 1.0f, ms / windowMs) * plot.getWidth();
+    };
+    auto gainToY = [&] (float e) { return plot.getBottom() - (1.0f - depth * (1.0f - e)) * plot.getHeight(); };
+
+    switch (t)
+    {
+        case Target::Attack:       return { timeToX (s.attackMs), gainToY (1.0f) };
+        case Target::Hold:         return { timeToX (s.attackMs + s.holdMs), gainToY (1.0f) };
+        case Target::DecaySustain: return { timeToX (s.attackMs + s.holdMs + s.decayMs), gainToY (s.sustain) };
+        case Target::Curve:
+        {
+            const float ms = s.attackMs + s.holdMs + s.decayMs * 0.5f;
+            return { timeToX (ms), gainToY (env::EnvelopeGenerator::evaluate (s, ms)) };
+        }
+        case Target::None: break;
+    }
+    return {};
+}
+
+EnvelopeDisplay::Target EnvelopeDisplay::findTarget (juce::Point<float> pos) const
+{
+    const auto plot = getPlotArea();
+    const float windowMs = getWindowMs();
+
+    Target best = Target::None;
+    float bestDist = hitRadius;
+    // Order matters for ties: when hold is 0 the hold handle sits on the attack handle; take hold
+    // (a drag to the left is turned into an attack drag in mouseDrag).
+    for (auto t : { Target::DecaySustain, Target::Hold, Target::Attack, Target::Curve })
+    {
+        const float d = getHandlePosition (t, plot, windowMs).getDistanceFrom (pos);
+        if (d < bestDist)
+        {
+            bestDist = d;
+            best = t;
+        }
+    }
+    if (best != Target::None)
+        return best;
+
+    // Anywhere close to the decay segment bends the curve.
+    const auto s = processor.getEnvelopeSettings();
+    const float depth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
+    const float ms = (pos.x - plot.getX()) / plot.getWidth() * windowMs;
+    const float decayStart = s.attackMs + s.holdMs;
+    if (ms > decayStart && ms < decayStart + s.decayMs)
+    {
+        const float gain = 1.0f - depth * (1.0f - env::EnvelopeGenerator::evaluate (s, ms));
+        const float y = plot.getBottom() - gain * plot.getHeight();
+        if (std::abs (y - pos.y) < 14.0f)
+            return Target::Curve;
+    }
+    return Target::None;
+}
+
+void EnvelopeDisplay::setHovered (Target t)
+{
+    if (t == hovered)
+        return;
+    hovered = t;
+    switch (t)
+    {
+        case Target::Attack:
+        case Target::Hold:         setMouseCursor (juce::MouseCursor::LeftRightResizeCursor); break;
+        case Target::DecaySustain: setMouseCursor (juce::MouseCursor::UpDownLeftRightResizeCursor); break;
+        case Target::Curve:        setMouseCursor (juce::MouseCursor::UpDownResizeCursor); break;
+        case Target::None:         setMouseCursor (juce::MouseCursor::NormalCursor); break;
+    }
+    repaint();
+}
+
+juce::StringArray EnvelopeDisplay::paramsFor (Target t) const
+{
+    switch (t)
+    {
+        case Target::Attack:       return { ParamIDs::attack };
+        case Target::Hold:         return { ParamIDs::hold };
+        case Target::DecaySustain: return { ParamIDs::decay, ParamIDs::sustain };
+        case Target::Curve:        return { ParamIDs::curve };
+        case Target::None:         break;
+    }
+    return {};
+}
+
+void EnvelopeDisplay::setParam (const char* id, float value)
+{
+    if (auto* p = processor.apvts.getParameter (id))
+    {
+        const float norm = p->convertTo0to1 (value);
+        if (std::isfinite (norm) && std::abs (norm - p->getValue()) > 1.0e-7f)
+            p->setValueNotifyingHost (norm);
+    }
+}
+
+void EnvelopeDisplay::mouseMove (const juce::MouseEvent& e)
+{
+    setHovered (findTarget (e.position));
+}
+
+void EnvelopeDisplay::mouseExit (const juce::MouseEvent&)
+{
+    if (dragging == Target::None)
+        setHovered (Target::None);
+}
+
+void EnvelopeDisplay::mouseDown (const juce::MouseEvent& e)
+{
+    const auto t = findTarget (e.position);
+    if (t == Target::None || e.mods.isPopupMenu())
+        return;
+
+    dragWindowMs = getWindowMs();
+    dragStart = processor.getEnvelopeSettings();
+    dragStartDepth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
+    dragging = t;
+    setHovered (t);
+    for (auto& id : paramsFor (t))
+        if (auto* p = processor.apvts.getParameter (id))
+            p->beginChangeGesture();
+}
+
+void EnvelopeDisplay::mouseDrag (const juce::MouseEvent& e)
+{
+    if (dragging == Target::None)
+        return;
+
+    const auto plot = getPlotArea();
+    const bool fine = e.mods.isShiftDown();
+    const float scale = fine ? 0.1f : 1.0f;
+    const float dx = (float) e.getDistanceFromDragStartX() * scale;
+    const float dy = (float) e.getDistanceFromDragStartY() * scale;
+    const float msPerPx = dragWindowMs / plot.getWidth();
+
+    // hold handle on top of attack (hold = 0) and dragged left: that's an attack drag
+    if (dragging == Target::Hold && dragStart.holdMs < 0.5f && dx < 0.0f)
+    {
+        if (auto* p = processor.apvts.getParameter (ParamIDs::hold)) p->endChangeGesture();
+        if (auto* p = processor.apvts.getParameter (ParamIDs::attack)) p->beginChangeGesture();
+        dragging = Target::Attack;
+        setHovered (Target::Attack);
+    }
+
+    // Time of the dragged handle; in sync mode it snaps to note-value lines (hold Shift to avoid).
+    auto handleTime = [&] (float startMs)
+    {
+        // A handle pinned at the right edge (value beyond the window) moves on from the edge
+        // when dragged left, so the drag follows the mouse.
+        double ms = (startMs > dragWindowMs && dx < 0.0f ? dragWindowMs : startMs) + dx * msPerPx;
+        if (! fine)
+        {
+            const double snapMs = 5.0 * msPerPx;
+            for (auto t : getSnapTimesMs (dragWindowMs))
+                if (std::abs (t - ms) < snapMs)
+                {
+                    ms = t;
+                    break;
+                }
+        }
+        return (float) ms;
+    };
+
+    const auto& s = dragStart;
+    switch (dragging)
+    {
+        case Target::Attack:
+            setParam (ParamIDs::attack, handleTime (s.attackMs));
+            break;
+        case Target::Hold:
+            setParam (ParamIDs::hold, handleTime (s.attackMs + s.holdMs) - s.attackMs);
+            break;
+        case Target::DecaySustain:
+        {
+            setParam (ParamIDs::decay, handleTime (s.attackMs + s.holdMs + s.decayMs) - s.attackMs - s.holdMs);
+            // vertical: sustain. The curve is drawn scaled by depth, so undo that for a 1:1 feel.
+            const float dGain = -dy / plot.getHeight();
+            setParam (ParamIDs::sustain, juce::jlimit (0.0f, 1.0f, s.sustain + dGain / juce::jmax (0.1f, dragStartDepth)));
+            break;
+        }
+        case Target::Curve:
+            // pull the segment down = faster drop (positive curve), up = rounder
+            setParam (ParamIDs::curve, juce::jlimit (-1.0f, 1.0f, s.curve + dy / (plot.getHeight() * 0.5f)));
+            break;
+        case Target::None:
+            break;
+    }
+}
+
+void EnvelopeDisplay::mouseUp (const juce::MouseEvent& e)
+{
+    if (dragging == Target::None)
+        return;
+
+    for (auto& id : paramsFor (dragging))
+        if (auto* p = processor.apvts.getParameter (id))
+            p->endChangeGesture();
+    dragging = Target::None;
+    dragWindowMs = 0.0f;
+    hovered = Target::None;
+    setHovered (findTarget (e.position));
+    repaint();
+}
+
+void EnvelopeDisplay::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    // reset the parameters of the clicked handle
+    for (auto& id : paramsFor (findTarget (e.position)))
+        if (auto* p = processor.apvts.getParameter (id))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (p->getDefaultValue());
+            p->endChangeGesture();
+        }
+}
+
+//==============================================================================
 void EnvelopeDisplay::paint (juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat();
     g.setColour (LNF::panel);
     g.fillRoundedRectangle (bounds, 6.0f);
 
-    auto plot = bounds.reduced (14.0f, 16.0f);
-    plot.removeFromRight (26.0f); // room for the gain meter
+    const auto plot = getPlotArea();
 
     const auto settings = processor.getEnvelopeSettings();
     const float depth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
@@ -172,11 +560,16 @@ void EnvelopeDisplay::paint (juce::Graphics& g)
     g.setColour (LNF::outline);
     for (int i = 1; i < 4; ++i)
     {
-        const float x = plot.getX() + plot.getWidth() * (float) i / 4.0f;
-        g.drawVerticalLine ((int) x, plot.getY(), plot.getBottom());
         const float y = plot.getY() + plot.getHeight() * (float) i / 4.0f;
         g.drawHorizontalLine ((int) y, plot.getX(), plot.getRight());
+        if (! sync)
+        {
+            const float x = plot.getX() + plot.getWidth() * (float) i / 4.0f;
+            g.drawVerticalLine ((int) x, plot.getY(), plot.getBottom());
+        }
     }
+    if (sync)
+        drawNoteGrid (g, plot, bounds);
 
     auto gainToY = [&] (float gain) { return plot.getBottom() - gain * plot.getHeight(); };
 
@@ -201,7 +594,42 @@ void EnvelopeDisplay::paint (juce::Graphics& g)
                                              LNF::accent.withAlpha (0.02f), plot.getX(), plot.getBottom(), false));
     g.fillPath (fill);
     g.setColour (LNF::accent);
-    g.strokePath (curve, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.strokePath (curve, juce::PathStrokeType (hovered == Target::Curve ? 3.0f : 2.0f,
+                                               juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // edit handles: small rings on the curve, filled when hovered/dragged
+    for (auto t : { Target::Attack, Target::Hold, Target::DecaySustain, Target::Curve })
+    {
+        if (t == Target::Hold && settings.holdMs < 0.5f && hovered != Target::Hold)
+            continue; // sits on the attack handle
+        const auto pos = getHandlePosition (t, plot, windowMs);
+        const bool active = hovered == t;
+        const float r = t == Target::Curve ? handleRadius - 1.5f : handleRadius;
+        auto ring = juce::Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (pos);
+        g.setColour (active ? LNF::accent : LNF::panel);
+        g.fillEllipse (ring);
+        g.setColour (active ? LNF::text : LNF::accent);
+        g.drawEllipse (ring, 1.5f);
+    }
+
+    // value read-out while dragging / hovering
+    if (hovered != Target::None)
+    {
+        juce::String readout;
+        for (auto& id : paramsFor (hovered))
+            if (auto* p = processor.apvts.getParameter (id))
+                readout << (readout.isEmpty() ? "" : "   ") << p->getName (20) << " " << p->getCurrentValueAsText();
+
+        g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+        const auto pos = getHandlePosition (hovered, plot, windowMs);
+        const float w = (float) juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), readout) + 12.0f;
+        auto box = juce::Rectangle<float> (w, 18.0f).withCentre ({ pos.x, pos.y + (pos.y < plot.getCentreY() ? 18.0f : -18.0f) });
+        box = box.withX (juce::jlimit (plot.getX(), plot.getRight() - w, box.getX()));
+        g.setColour (LNF::background.withAlpha (0.85f));
+        g.fillRoundedRectangle (box, 4.0f);
+        g.setColour (LNF::text);
+        g.drawText (readout, box, juce::Justification::centred, false);
+    }
 
     // playhead
     if (msSinceTrigger <= windowMs)
