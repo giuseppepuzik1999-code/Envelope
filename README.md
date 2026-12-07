@@ -14,6 +14,7 @@ oder **bei jedem erkannten Noten-Anschlag** neu gestartet.
 | --- | --- |
 | **Tempo Sync** | Liest BPM und Song-Position der DAW und startet die Hüllkurve auf jedem Raster-Schritt: 1/32, 1/16T, 1/16, 1/8T, 1/8, 1/4T, 1/4, 1/2, 1 Bar, 2 Bars, 4 Bars. Bar-Längen folgen der Taktart der DAW. Bei gestopptem Transport läuft die Hüllkurve im DAW-Tempo frei weiter, damit man sie trotzdem hört. |
 | **Transient** | Erkennt den Anschlag (Attack) einzelner Noten im Eingangssignal und startet die Hüllkurve bei jeder neuen Note. |
+| **MIDI** | Startet die Hüllkurve bei jedem eingehenden MIDI-Note-On (sample-genau). Siehe unten, wie man MIDI in FL Studio an den Effekt schickt. |
 
 **Hüllkurve (Shape)**
 
@@ -26,12 +27,31 @@ oder **bei jedem erkannten Noten-Anschlag** neu gestartet.
 
 **Noten-Erkennung (nur im Transient-Modus)**
 
-- **Threshold**: Mindestpegel, ab dem ein Anschlag zählt.
-- **Sensitivity**: Wie stark der Pegel gegenüber dem Durchschnitt springen muss (kleiner = empfindlicher).
-- **Retrigger**: Mindestabstand zwischen zwei erkannten Noten.
+- **Threshold**: Sobald der Pegel von unten über den Threshold steigt, wird immer getriggert. Erst wenn der Pegel wieder 3 dB unter den Threshold gefallen ist, ist dieser Trigger wieder scharf (verhindert Flattern, wenn ein Signal genau auf dem Threshold liegt).
+- **Sensitivity**: Für Noten, die kommen, während der Pegel noch über dem Threshold ist (z. B. schnelle Hits auf einem ausklingenden Ton): So viele dB muss der Pegel gegenüber dem kurzen Durchschnitt springen (kleiner = empfindlicher, 0,5 – 24 dB).
+- **Retrigger**: Mindestabstand zwischen zwei erkannten Noten (1 ms – 1 s).
 
-Der Balken unter der Grafik zeigt im Transient-Modus den Eingangspegel und die
-Threshold-Marke. Der Punkt oben rechts blinkt bei jedem Trigger.
+Die Erkennung nutzt den lautesten Kanal (kein Mono-Mix, damit sich Stereo-Anteile
+nicht auslöschen) und reagiert ohne Verzögerung auf das erste Sample über dem
+Threshold. Der Balken unter der Grafik zeigt im Transient-Modus genau den Pegel,
+der mit dem Threshold verglichen wird, und die Threshold-Marke. Der Punkt oben
+rechts blinkt bei jedem Trigger.
+
+**MIDI-Trigger (nur im MIDI-Modus)**
+
+- **Note**: *Any* = jede Note triggert, sonst nur die gewählte Note (Oktav-Zählung wie in FL Studio, Note 60 = C5).
+- **Velocity**: Wie stark die Anschlagstärke die Wirkung (Depth) skaliert. 0 % = jede Note wirkt gleich, 100 % = leise Noten wirken entsprechend schwächer.
+
+**Bedienung der Regler**: Shift gedrückt halten beim Ziehen (oder Mausrad) für
+10× feinere Schritte, Doppelklick setzt auf den Standardwert zurück, ein Klick
+auf den Wert darunter erlaubt die direkte Eingabe (z. B. `-37.5`).
+
+### MIDI in FL Studio an den Effekt schicken
+
+1. Envelope wie gewohnt in einen Mixer-Insert laden.
+2. Im Envelope-Fenster oben links auf das Zahnrad/Menü → *Settings* (Wrapper-Einstellungen) und bei **MIDI → Input port** eine freie Portnummer wählen, z. B. 1.
+3. Im Channel Rack einen **MIDI Out**-Kanal anlegen und dort denselben **Port** (1) einstellen.
+4. Noten für den MIDI-Out-Kanal ins Piano Roll schreiben, in Envelope den Modus **MIDI** wählen.
 
 **Output**: Ausgangspegel (−24 bis +12 dB).
 

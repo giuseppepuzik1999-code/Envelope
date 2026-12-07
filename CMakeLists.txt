@@ -37,7 +37,7 @@ juce_add_plugin(Envelope
     PLUGIN_CODE                 Envl
     FORMATS                     VST3 Standalone
     IS_SYNTH                    FALSE
-    NEEDS_MIDI_INPUT            FALSE
+    NEEDS_MIDI_INPUT            TRUE
     NEEDS_MIDI_OUTPUT           FALSE
     IS_MIDI_EFFECT              FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
