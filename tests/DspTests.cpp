@@ -106,11 +106,97 @@ static void testTransientDetector()
         CHECK (onsets[i] >= noteStarts[i] && onsets[i] - noteStarts[i] < 480); // < 10 ms latency
 }
 
+// Feeds a signal to a fresh detector and returns the sample indices of onsets.
+template <typename Fn>
+static std::vector<int> runDetector (Fn&& signal, int numSamples, float thresholdDb, float sensDb, float retrigMs)
+{
+    env::TransientDetector d;
+    d.prepare (48000.0);
+    d.setThresholdDb (thresholdDb);
+    d.setSensitivityDb (sensDb);
+    d.setMinIntervalMs (retrigMs);
+    std::vector<int> onsets;
+    for (int i = 0; i < numSamples; ++i)
+        if (d.process (signal (i)))
+            onsets.push_back (i);
+    return onsets;
+}
+
+static void testThresholdCrossingAlwaysFires()
+{
+    // A slow swell (no sharp attack at all) must still trigger once it passes the threshold.
+    const double sr = 48000.0;
+    auto swell = [sr] (int i)
+    {
+        const float t = (float) (i / sr);
+        const float amp = std::min (1.0f, t / 0.5f) * 0.3f;        // 500 ms fade-in to -10 dBFS
+        return amp * std::sin (2.0f * 3.14159265f * 110.0f * t);
+    };
+    auto onsets = runDetector (swell, 48000, -20.0f, 12.0f, 50.0f);
+    CHECK (onsets.size() == 1);
+    // -20 dB = 0.1, reached at t = 0.1/0.3*0.5 s ~ 167 ms (plus waveform peak timing)
+    if (! onsets.empty())
+        CHECK (onsets[0] > 7000 && onsets[0] < 8800);
+}
+
+static void testNoChatterAtThreshold()
+{
+    // A steady tone sitting right at the threshold, with small level wobble, triggers only once.
+    const double sr = 48000.0;
+    auto tone = [sr] (int i)
+    {
+        const float t = (float) (i / sr);
+        const float amp = 0.1f * (1.0f + 0.1f * std::sin (2.0f * 3.14159265f * 3.0f * t)); // +-0.8 dB
+        return amp * std::sin (2.0f * 3.14159265f * 440.0f * t);
+    };
+    auto onsets = runDetector (tone, 96000, -20.0f, 6.0f, 10.0f);
+    CHECK (onsets.size() == 1);
+}
+
+static void testBassNoteTriggersOnce()
+{
+    // A 45 Hz bass note must not retrigger on its own waveform even with a short retrigger time.
+    const double sr = 48000.0;
+    auto bass = [sr] (int i)
+    {
+        const float t = (float) (i / sr);
+        return 0.5f * std::exp (-t * 3.0f) * std::sin (2.0f * 3.14159265f * 45.0f * t);
+    };
+    auto onsets = runDetector (bass, 48000, -40.0f, 6.0f, 5.0f);
+    CHECK (onsets.size() == 1);
+}
+
+static void testHitsOverRingingNote()
+{
+    // Hits every 125 ms on top of a sustained loud pad: the level never drops below the
+    // threshold, so these must be found through the level jump.
+    const double sr = 48000.0;
+    const int spacing = 6000;
+    auto sig = [sr, spacing] (int i)
+    {
+        const float t = (float) (i / sr);
+        float x = 0.1f * std::sin (2.0f * 3.14159265f * 200.0f * t);            // pad at -20 dB
+        const int k = i / spacing;
+        const float th = (float) (i - k * spacing) / (float) sr;
+        x += 0.5f * std::exp (-th * 40.0f) * std::sin (2.0f * 3.14159265f * 1000.0f * th);
+        return x;
+    };
+    auto onsets = runDetector (sig, spacing * 8, -30.0f, 6.0f, 30.0f);
+    std::printf ("ringing hits:"); for (int o : onsets) std::printf (" %d", o); std::printf ("\n");
+    CHECK (onsets.size() == 8);
+    for (size_t i = 0; i < onsets.size(); ++i)
+        CHECK (onsets[i] - (int) i * spacing >= 0 && onsets[i] - (int) i * spacing < 96); // < 2 ms
+}
+
 int main()
 {
     testEnvelopeShape();
     testSyncClock();
     testTransientDetector();
+    testThresholdCrossingAlwaysFires();
+    testNoChatterAtThreshold();
+    testBassNoteTriggersOnce();
+    testHitsOverRingingNote();
     if (failures == 0) std::printf ("All DSP tests passed.\n");
     return failures == 0 ? 0 : 1;
 }

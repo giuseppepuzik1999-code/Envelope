@@ -16,9 +16,11 @@ namespace ParamIDs
     inline constexpr auto sensitivity = "sensitivity";
     inline constexpr auto retrigger   = "retrigger";
     inline constexpr auto output      = "output";
+    inline constexpr auto midiNote    = "midiNote";
+    inline constexpr auto midiVelocity = "midiVelocity";
 }
 
-enum class TriggerMode { TempoSync = 0, Transient = 1 };
+enum class TriggerMode { TempoSync = 0, Transient = 1, Midi = 2 };
 
 struct Division
 {
