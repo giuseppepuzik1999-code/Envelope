@@ -105,7 +105,8 @@ void EnvelopeDisplay::paint (juce::Graphics& g)
 
     const auto settings = processor.getEnvelopeSettings();
     const float depth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
-    const bool sync = processor.apvts.getRawParameterValue (ParamIDs::mode)->load() < 0.5f;
+    const int mode = juce::roundToInt (processor.apvts.getRawParameterValue (ParamIDs::mode)->load());
+    const bool sync = mode == (int) TriggerMode::TempoSync;
 
     // Time window shown: one grid step in sync mode, otherwise the envelope length + some sustain.
     const float shapeMs = settings.attackMs + settings.holdMs + settings.decayMs;
@@ -175,7 +176,7 @@ void EnvelopeDisplay::paint (juce::Graphics& g)
     g.drawText (sync ? "1 step = " + windowText : windowText, plot.toNearestInt().removeFromBottom (14),
                 juce::Justification::bottomRight);
 
-    if (! sync)
+    if (mode == (int) TriggerMode::Transient)
     {
         // input level of the detector, as a thin bar at the bottom
         const float db = juce::Decibels::gainToDecibels (inputLevel, -70.0f);
@@ -211,6 +212,9 @@ Knob::Knob (juce::AudioProcessorValueTreeState& state, const juce::String& param
     addAndMakeVisible (label);
 
     attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (state, paramID, slider);
+
+    if (auto* p = state.getParameter (paramID))
+        slider.setDoubleClickReturnValue (true, (double) p->convertFrom0to1 (p->getDefaultValue()));
 }
 
 void Knob::resized()
@@ -232,11 +236,13 @@ EnvelopeAudioProcessorEditor::EnvelopeAudioProcessorEditor (EnvelopeAudioProcess
       threshold (p.apvts, ParamIDs::threshold, "Threshold"),
       sensitivity (p.apvts, ParamIDs::sensitivity, "Sensitivity"),
       retrigger (p.apvts, ParamIDs::retrigger, "Retrigger"),
-      output (p.apvts, ParamIDs::output, "Output")
+      output (p.apvts, ParamIDs::output, "Output"),
+      midiNote (p.apvts, ParamIDs::midiNote, "Note"),
+      midiVelocity (p.apvts, ParamIDs::midiVelocity, "Velocity")
 {
     setLookAndFeel (&lnf);
 
-    for (auto* b : { &syncButton, &transientButton })
+    for (auto* b : { &syncButton, &transientButton, &midiButton })
     {
         b->setClickingTogglesState (false);
         addAndMakeVisible (*b);
@@ -253,6 +259,7 @@ EnvelopeAudioProcessorEditor::EnvelopeAudioProcessorEditor (EnvelopeAudioProcess
     };
     syncButton.onClick      = [setMode] { setMode (0); };
     transientButton.onClick = [setMode] { setMode (1); };
+    midiButton.onClick      = [setMode] { setMode (2); };
 
     for (auto& d : divisions)
         divisionBox.addItem (d.name, divisionBox.getNumItems() + 1);
@@ -270,7 +277,9 @@ EnvelopeAudioProcessorEditor::EnvelopeAudioProcessorEditor (EnvelopeAudioProcess
 
     for (auto* k : { &attack, &hold, &decay, &sustain, &curve, &depth, &threshold, &sensitivity, &retrigger, &output })
         addAndMakeVisible (*k);
-    for (auto* k : { &threshold, &sensitivity, &retrigger })
+    addChildComponent (midiNote);
+    addChildComponent (midiVelocity);
+    for (auto* k : { &threshold, &sensitivity, &retrigger, &midiNote, &midiVelocity })
         k->slider.setColour (juce::Slider::rotarySliderFillColourId, LNF::accent2);
 
     setSize (840, 470);
@@ -293,14 +302,28 @@ void EnvelopeAudioProcessorEditor::timerCallback()
 
 void EnvelopeAudioProcessorEditor::updateModeUI()
 {
-    const bool sync = processor.apvts.getRawParameterValue (ParamIDs::mode)->load() < 0.5f;
+    const int mode = juce::roundToInt (processor.apvts.getRawParameterValue (ParamIDs::mode)->load());
+    if (mode == shownMode)
+        return;
+    shownMode = mode;
+
+    const bool sync = mode == (int) TriggerMode::TempoSync;
+    const bool midi = mode == (int) TriggerMode::Midi;
     syncButton.setToggleState (sync, juce::dontSendNotification);
-    transientButton.setToggleState (! sync, juce::dontSendNotification);
+    transientButton.setToggleState (mode == (int) TriggerMode::Transient, juce::dontSendNotification);
+    midiButton.setToggleState (midi, juce::dontSendNotification);
     divisionBox.setEnabled (sync);
+
     for (auto* k : { &threshold, &sensitivity, &retrigger })
+    {
+        k->setVisible (! midi);
         k->setEnabled (! sync);
-    for (auto* k : { &threshold, &sensitivity, &retrigger })
         k->setAlpha (sync ? 0.45f : 1.0f);
+    }
+    for (auto* k : { &midiNote, &midiVelocity })
+        k->setVisible (midi);
+
+    repaint (detectionSection);
 }
 
 void EnvelopeAudioProcessorEditor::paint (juce::Graphics& g)
@@ -322,7 +345,7 @@ void EnvelopeAudioProcessorEditor::paint (juce::Graphics& g)
         g.drawText (title, r.getX() + 18, r.getY() + 8, r.getWidth() - 20, 16, juce::Justification::centredLeft);
     };
     drawSection (envelopeSection, "SHAPE", LNF::accent);
-    drawSection (detectionSection, "NOTE DETECTION", LNF::accent2);
+    drawSection (detectionSection, shownMode == (int) TriggerMode::Midi ? "MIDI TRIGGER" : "NOTE DETECTION", LNF::accent2);
     drawSection (outputSection, "OUT", LNF::text);
 }
 
@@ -336,6 +359,8 @@ void EnvelopeAudioProcessorEditor::resized()
     header.removeFromRight (10);
     divisionBox.setBounds (header.removeFromRight (100).reduced (0, 5));
     header.removeFromRight (16);
+    midiButton.setBounds (header.removeFromRight (70).reduced (0, 5));
+    header.removeFromRight (4);
     transientButton.setBounds (header.removeFromRight (110).reduced (0, 5));
     header.removeFromRight (4);
     syncButton.setBounds (header.removeFromRight (110).reduced (0, 5));
@@ -360,5 +385,13 @@ void EnvelopeAudioProcessorEditor::resized()
     };
     layoutKnobs (envelopeSection, { &attack, &hold, &decay, &sustain, &curve, &depth });
     layoutKnobs (detectionSection, { &threshold, &sensitivity, &retrigger });
+    {
+        // MIDI knobs share the detection section; keep them the same size as the detection knobs.
+        auto area = detectionSection.withTrimmedTop (28).reduced (8, 6);
+        const int w = area.getWidth() / 3;
+        area = area.withSizeKeepingCentre (2 * w, area.getHeight());
+        midiNote.setBounds (area.removeFromLeft (w));
+        midiVelocity.setBounds (area.removeFromLeft (w));
+    }
     layoutKnobs (outputSection, { &output });
 }

@@ -53,6 +53,8 @@ EnvelopeAudioProcessor::EnvelopeAudioProcessor()
     sensitivityParam = apvts.getRawParameterValue (ParamIDs::sensitivity);
     retriggerParam   = apvts.getRawParameterValue (ParamIDs::retrigger);
     outputParam      = apvts.getRawParameterValue (ParamIDs::output);
+    midiNoteParam    = apvts.getRawParameterValue (ParamIDs::midiNote);
+    midiVelParam     = apvts.getRawParameterValue (ParamIDs::midiVelocity);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout EnvelopeAudioProcessor::createParameterLayout()
@@ -65,7 +67,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout EnvelopeAudioProcessor::crea
         divisionNames.add (d.name);
 
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::mode, 1 }, "Trigger Mode",
-                                                        StringArray { "Tempo Sync", "Transient" }, 0));
+                                                        StringArray { "Tempo Sync", "Transient", "MIDI" }, 0));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::division, 1 }, "Division",
                                                         divisionNames, defaultDivisionIndex));
 
@@ -86,12 +88,36 @@ juce::AudioProcessorValueTreeState::ParameterLayout EnvelopeAudioProcessor::crea
 
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::threshold, 1 }, "Threshold",
                                                        NormalisableRange<float> (-70.0f, 0.0f, 0.1f), -40.0f, dbAttributes()));
-    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::sensitivity, 1 }, "Sensitivity",
-                                                       NormalisableRange<float> (1.0f, 24.0f, 0.1f), 6.0f,
-                                                       AudioParameterFloatAttributes().withStringFromValueFunction (
-                                                           [] (float v, int) { return String (v, 1) + " dB"; })));
+    {
+        NormalisableRange<float> sensRange (0.5f, 24.0f, 0.1f);
+        sensRange.setSkewForCentre (6.0f);   // more resolution in the useful 1-10 dB area
+        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::sensitivity, 1 }, "Sensitivity",
+                                                           sensRange, 6.0f, dbAttributes()));
+    }
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::retrigger, 1 }, "Retrigger Time",
-                                                       msRange (5.0f, 1000.0f, 80.0f), 60.0f, msAttributes()));
+                                                       msRange (1.0f, 1000.0f, 60.0f), 60.0f, msAttributes()));
+
+    layout.add (std::make_unique<AudioParameterInt> (ParameterID { ParamIDs::midiNote, 1 }, "MIDI Note", -1, 127, -1,
+                                                     AudioParameterIntAttributes()
+                                                         .withStringFromValueFunction ([] (int v, int)
+                                                         {
+                                                             // Octave numbering like FL Studio: note 60 = C5
+                                                             return v < 0 ? String ("Any")
+                                                                          : MidiMessage::getMidiNoteName (v, true, true, 5) + " (" + String (v) + ")";
+                                                         })
+                                                         .withValueFromStringFunction ([] (const String& s)
+                                                         {
+                                                             const auto t = s.upToFirstOccurrenceOf ("(", false, false).trim();
+                                                             if (t.isEmpty() || t.equalsIgnoreCase ("any")) return -1;
+                                                             if (t.containsOnly ("0123456789")) return jlimit (0, 127, t.getIntValue());
+                                                             for (int n = 0; n < 128; ++n)
+                                                                 if (MidiMessage::getMidiNoteName (n, true, true, 5).equalsIgnoreCase (t)
+                                                                     || MidiMessage::getMidiNoteName (n, false, true, 5).equalsIgnoreCase (t))
+                                                                     return n;
+                                                             return -1;
+                                                         })));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::midiVelocity, 1 }, "MIDI Velocity",
+                                                       NormalisableRange<float> (0.0f, 1.0f), 0.0f, percentAttributes()));
 
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::output, 1 }, "Output",
                                                        NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f, dbAttributes()));
@@ -116,6 +142,7 @@ void EnvelopeAudioProcessor::prepareToPlay (double sampleRate, int)
     outputGain.reset (sampleRate, 0.02);
     declickCoeff = (float) (1.0 - std::exp (-1.0 / (0.0007 * sampleRate))); // ~0.7 ms
     smoothedGain = 1.0f;
+    velocityScale = 1.0f;
     outputGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (outputParam->load()));
 }
 
@@ -144,7 +171,7 @@ double EnvelopeAudioProcessor::getStepLengthMs() const
     return getStepInQuarters() * 60000.0 / juce::jmax (1.0f, uiBpm.load());
 }
 
-void EnvelopeAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void EnvelopeAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
 
@@ -181,25 +208,43 @@ void EnvelopeAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     detector.setThresholdDb (thresholdParam->load());
     detector.setSensitivityDb (sensitivityParam->load());
     detector.setMinIntervalMs (retriggerParam->load());
+    const int midiNote = juce::roundToInt (midiNoteParam->load());
+    const float velAmount = midiVelParam->load();
     const float depth = depthParam->load();
     const double stepQuarters = getStepInQuarters();
     outputGain.setTargetValue (juce::Decibels::decibelsToGain (outputParam->load()));
 
     auto* const* channels = buffer.getArrayOfWritePointers();
-    const float monoScale = 1.0f / (float) juce::jmax (1, numChannels);
     int triggers = 0;
     float gainNow = 1.0f;
+
+    // MIDI note-ons are handled sample-accurately; other modes ignore MIDI.
+    auto midiIt = midi.cbegin();
+    const auto midiEnd = midi.cend();
 
     for (int i = 0; i < numSamples; ++i)
     {
         // The detector always runs so its meter is live, but it only triggers in Transient mode.
-        float mono = 0.0f;
+        float peak = 0.0f;
         for (int ch = 0; ch < numChannels; ++ch)
-            mono += channels[ch][i];
-        const bool onset = detector.process (mono * monoScale);
+            peak = juce::jmax (peak, std::abs (channels[ch][i]));
+        const bool onset = detector.process (peak);
         const bool gridStep = clock.next (stepQuarters);
 
-        if ((mode == TriggerMode::Transient && onset) || (mode == TriggerMode::TempoSync && gridStep))
+        bool noteOn = false;
+        for (; midiIt != midiEnd && (*midiIt).samplePosition <= i; ++midiIt)
+        {
+            const auto msg = (*midiIt).getMessage();
+            if (msg.isNoteOn() && (midiNote < 0 || msg.getNoteNumber() == midiNote))
+            {
+                noteOn = true;
+                velocityScale = 1.0f - velAmount * (1.0f - msg.getFloatVelocity());
+            }
+        }
+
+        if ((mode == TriggerMode::Transient && onset)
+            || (mode == TriggerMode::TempoSync && gridStep)
+            || (mode == TriggerMode::Midi && noteOn))
         {
             envelope.trigger();
             samplesSinceTrigger = 0.0;
@@ -207,7 +252,8 @@ void EnvelopeAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         }
 
         const float e = envelope.next();
-        gainNow = 1.0f - depth * (1.0f - e);
+        const float d = mode == TriggerMode::Midi ? depth * velocityScale : depth;
+        gainNow = 1.0f - d * (1.0f - e);
         smoothedGain += declickCoeff * (gainNow - smoothedGain);
         const float g = smoothedGain * outputGain.getNextValue();
 
@@ -219,7 +265,7 @@ void EnvelopeAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
     uiEnvelopeLevel.store (gainNow);
     uiMsSinceTrigger.store ((float) (samplesSinceTrigger * 1000.0 / currentSampleRate));
-    uiInputLevel.store (detector.getFastLevel());
+    uiInputLevel.store (detector.getLevel());
     if (triggers > 0)
         uiTriggerCount.fetch_add (triggers);
 }

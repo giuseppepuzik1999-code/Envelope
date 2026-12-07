@@ -43,14 +43,38 @@ private:
     float inputLevel = 0.0f;
 };
 
-/** A labelled rotary knob attached to a parameter. */
+/** Rotary slider with a fine mode: hold Shift while dragging (or use the mouse wheel) for 10x finer steps. */
+class FineSlider : public juce::Slider
+{
+public:
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        setMouseDragSensitivity (e.mods.isShiftDown() ? 2500 : 250);
+        juce::Slider::mouseDown (e);
+    }
+
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (e.mods.isShiftDown())
+        {
+            auto d = w;
+            d.deltaX *= 0.1f;
+            d.deltaY *= 0.1f;
+            juce::Slider::mouseWheelMove (e, d);
+            return;
+        }
+        juce::Slider::mouseWheelMove (e, w);
+    }
+};
+
+/** A labelled rotary knob attached to a parameter. Double-click resets it, Shift-drag is fine adjustment. */
 class Knob : public juce::Component
 {
 public:
     Knob (juce::AudioProcessorValueTreeState&, const juce::String& paramID, const juce::String& label);
     void resized() override;
 
-    juce::Slider slider;
+    FineSlider slider;
     juce::Label label;
 
 private:
@@ -73,7 +97,7 @@ private:
     EnvelopeAudioProcessor& processor;
     EnvelopeLookAndFeel lnf;
 
-    juce::TextButton syncButton { "TEMPO SYNC" }, transientButton { "TRANSIENT" };
+    juce::TextButton syncButton { "TEMPO SYNC" }, transientButton { "TRANSIENT" }, midiButton { "MIDI" };
     juce::ComboBox divisionBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> divisionAttachment;
     juce::Label bpmLabel;
@@ -83,6 +107,8 @@ private:
     Knob attack, hold, decay, sustain, curve, depth;
     Knob threshold, sensitivity, retrigger;
     Knob output;
+    Knob midiNote, midiVelocity;
+    int shownMode = -1;
 
     juce::Rectangle<int> envelopeSection, detectionSection, outputSection;
 
