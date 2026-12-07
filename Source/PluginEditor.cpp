@@ -1,5 +1,7 @@
 #include "PluginEditor.h"
 
+#include <cmath>
+
 using LNF = EnvelopeLookAndFeel;
 
 //==============================================================================
@@ -81,17 +83,73 @@ EnvelopeDisplay::EnvelopeDisplay (EnvelopeAudioProcessor& p) : processor (p)
 
 void EnvelopeDisplay::timerCallback()
 {
+    // Values come from the audio thread. Never let NaN/Inf or out-of-range numbers reach the
+    // renderer: broken geometry can corrupt the GPU (Direct2D) surface of the whole window.
+    auto sane = [] (float v, float lo, float hi, float fallback)
+    {
+        return std::isfinite (v) ? juce::jlimit (lo, hi, v) : fallback;
+    };
+
+    bool changed = false;
+
     const int count = processor.uiTriggerCount.load();
     if (count != lastTriggerCount)
     {
         lastTriggerCount = count;
         flash = 1.0f;
+        changed = true;
     }
-    flash *= 0.85f;
-    level = processor.uiEnvelopeLevel.load();
-    msSinceTrigger = processor.uiMsSinceTrigger.load();
-    inputLevel = processor.uiInputLevel.load();
-    repaint();
+    else if (flash > 0.0f)
+    {
+        flash *= 0.85f;
+        if (flash < 0.01f)
+            flash = 0.0f; // stop decaying into denormals and stop repainting
+        changed = true;
+    }
+
+    const float newLevel = sane (processor.uiEnvelopeLevel.load(), 0.0f, 1.0f, 1.0f);
+    const float newMs    = sane (processor.uiMsSinceTrigger.load(), 0.0f, 1.0e7f, 1.0e7f);
+    const float newInput = sane (processor.uiInputLevel.load(), 0.0f, 16.0f, 0.0f);
+
+    auto moved = [] (float a, float b, float eps) { return std::abs (a - b) > eps; };
+    // The playhead only matters while it is inside the visible window.
+    const float windowMs = getWindowMs();
+    const bool playheadVisible = newMs <= windowMs || msSinceTrigger <= windowMs;
+    changed = changed || moved (newLevel, level, 1.0e-4f)
+                      || (playheadVisible && moved (newMs, msSinceTrigger, 0.05f))
+                      || moved (newInput, inputLevel, 1.0e-5f);
+
+    level = newLevel;
+    msSinceTrigger = newMs;
+    inputLevel = newInput;
+
+    // Parameter changes (knobs, automation, mode) also change the drawing.
+    const auto settings = processor.getEnvelopeSettings();
+    const float depth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
+    const float mode  = processor.apvts.getRawParameterValue (ParamIDs::mode)->load();
+    const float thr   = processor.apvts.getRawParameterValue (ParamIDs::threshold)->load();
+    const float step  = (float) processor.getStepLengthMs();
+    const std::array<float, 9> snapshot { settings.attackMs, settings.holdMs, settings.decayMs, settings.sustain,
+                                           settings.curve, depth, mode, thr, step };
+    if (snapshot != lastSnapshot)
+    {
+        lastSnapshot = snapshot;
+        changed = true;
+    }
+
+    if (changed)
+        repaint();
+}
+
+float EnvelopeDisplay::getWindowMs() const
+{
+    // Time window shown: one grid step in sync mode, otherwise the envelope length + some sustain.
+    const auto settings = processor.getEnvelopeSettings();
+    const bool sync = processor.apvts.getRawParameterValue (ParamIDs::mode)->load() < 0.5f;
+    const float shapeMs = settings.attackMs + settings.holdMs + settings.decayMs;
+    const float windowMs = sync ? (float) processor.getStepLengthMs()
+                                : juce::jmax (50.0f, shapeMs * 1.25f);
+    return std::isfinite (windowMs) && windowMs > 0.0f ? windowMs : 1000.0f;
 }
 
 void EnvelopeDisplay::paint (juce::Graphics& g)
@@ -107,10 +165,7 @@ void EnvelopeDisplay::paint (juce::Graphics& g)
     const float depth = processor.apvts.getRawParameterValue (ParamIDs::depth)->load();
     const bool sync = processor.apvts.getRawParameterValue (ParamIDs::mode)->load() < 0.5f;
 
-    // Time window shown: one grid step in sync mode, otherwise the envelope length + some sustain.
-    const float shapeMs = settings.attackMs + settings.holdMs + settings.decayMs;
-    const float windowMs = sync ? (float) processor.getStepLengthMs()
-                                : juce::jmax (50.0f, shapeMs * 1.25f);
+    const float windowMs = getWindowMs();
 
     // grid lines
     g.setColour (LNF::outline);
@@ -130,7 +185,8 @@ void EnvelopeDisplay::paint (juce::Graphics& g)
     {
         const float t = (float) i / (float) points;
         const float e = env::EnvelopeGenerator::evaluate (settings, t * windowMs);
-        const float gain = 1.0f - depth * (1.0f - e);
+        float gain = 1.0f - depth * (1.0f - e);
+        gain = std::isfinite (gain) ? juce::jlimit (0.0f, 1.0f, gain) : 1.0f;
         const float x = plot.getX() + t * plot.getWidth();
         const float y = gainToY (gain);
         if (i == 0) { curve.startNewSubPath (x, y); fill.startNewSubPath (x, plot.getBottom()); }
@@ -181,12 +237,12 @@ void EnvelopeDisplay::paint (juce::Graphics& g)
         const float db = juce::Decibels::gainToDecibels (inputLevel, -70.0f);
         const float w = juce::jmap (db, -70.0f, 0.0f, 0.0f, plot.getWidth());
         const float thrDb = processor.apvts.getRawParameterValue (ParamIDs::threshold)->load();
-        const float thrX = plot.getX() + juce::jmap (thrDb, -70.0f, 0.0f, 0.0f, plot.getWidth());
+        const float thrX = plot.getX() + juce::jmap (juce::jlimit (-70.0f, 0.0f, thrDb), -70.0f, 0.0f, 0.0f, plot.getWidth());
         auto bar = juce::Rectangle<float> (plot.getX(), bounds.getBottom() - 9.0f, plot.getWidth(), 4.0f);
         g.setColour (LNF::outline);
         g.fillRect (bar);
         g.setColour (LNF::accent2.withAlpha (0.8f));
-        g.fillRect (bar.withWidth (w));
+        g.fillRect (bar.withWidth (juce::jlimit (0.0f, plot.getWidth(), w)));
         g.setColour (LNF::text);
         g.fillRect (juce::Rectangle<float> (thrX - 1.0f, bar.getY() - 2.0f, 2.0f, 8.0f));
     }
@@ -276,6 +332,19 @@ EnvelopeAudioProcessorEditor::EnvelopeAudioProcessorEditor (EnvelopeAudioProcess
     setSize (840, 470);
     updateModeUI();
     startTimerHz (10);
+}
+
+void EnvelopeAudioProcessorEditor::parentHierarchyChanged()
+{
+    AudioProcessorEditor::parentHierarchyChanged();
+   #if JUCE_WINDOWS
+    // JUCE 8 renders with Direct2D on Windows by default. Inside some hosts (FL Studio) its swap
+    // chain can get out of sync after running for a while, which shows up as glitches across the
+    // whole plug-in window. The software renderer is plenty fast for this UI and is stable.
+    if (auto* peer = getPeer())
+        if (peer->getCurrentRenderingEngine() != 0 && peer->getAvailableRenderingEngines().size() > 1)
+            peer->setCurrentRenderingEngine (0);
+   #endif
 }
 
 EnvelopeAudioProcessorEditor::~EnvelopeAudioProcessorEditor()
